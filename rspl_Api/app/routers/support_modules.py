@@ -122,20 +122,34 @@ def get_modules_data(field_name: str, cust_id: int) -> ModulesData:
         if field_name == "Invoices":
             cursor.execute(
                 """
-                SELECT sm.Voucherno AS VoucherNo, sm.Date,
+                SELECT sm.Voucherno AS VoucherNo, sm.Date, sm.TotalAmount AS BillValue,
                        ISNULL((SELECT value FROM udfdetail WHERE udfid=1 AND voucherno=sm.voucherno AND TransTypeID=1), 0) AS AssessableValue,
+                       (SELECT TRY_CAST(value AS datetime) FROM udfdetail WHERE udfid=5 AND voucherno=sm.voucherno AND TransTypeID=1) AS ExpiryDate,
+                       ISNULL((SELECT value FROM udfdetail WHERE udfid=6 AND voucherno=sm.voucherno AND TransTypeID=1), '') AS InstalledBy,
+                       ISNULL((SELECT TOP 1 Slm.name FROM CustOrderMaster Cm INNER JOIN Salesman slm ON cm.Salesmanid = Slm.Salesmanid
+                               WHERE Cm.OrderNo = Sm.OrderNo), '') AS SOBY,
                        sm.netamount AS NetAmt, sm.Balance AS OutstandingAmt
                 FROM salesmaster sm WHERE custid = ? ORDER BY date DESC
                 """,
                 cust_id,
             )
             rows = _row(cursor)
+            # Same columns as the legacy Modules.aspx.vb "Invoices" query
+            # (the earlier port mislabelled AssessableValue as "Bill Value"
+            # and dropped Expiry Date / Installed By / SOBY). VoucherNo is
+            # rendered as a link by the Angular page, which opens
+            # /support/sales-invoice-details (legacy lnkbtnSInvoice_Click).
             return ModulesData(
                 title="Total Invoices",
                 rows=[
                     {
                         "VoucherNo": r["VoucherNo"], "Date": r["Date"].isoformat() if r["Date"] else None,
-                        "Bill Value": float(r.get("AssessableValue") or 0), "Net Amt": float(r["NetAmt"] or 0),
+                        "Bill Value": float(r["BillValue"] or 0),
+                        "Assessable Value": r["AssessableValue"],
+                        "Expiry Date": r["ExpiryDate"].date().isoformat() if r["ExpiryDate"] else "",
+                        "Installed By": r["InstalledBy"] or "",
+                        "SOBY": r["SOBY"] or "",
+                        "Net Amt": float(r["NetAmt"] or 0),
                         "Outstanding Amt": float(r["OutstandingAmt"] or 0),
                     }
                     for r in rows
@@ -219,6 +233,54 @@ def get_modules_data(field_name: str, cust_id: int) -> ModulesData:
         cursor.execute("EXEC license_WebProc_CheckSoftwareVersions ?, 1, ''", cust_id)
         rows = _row(cursor)
         return ModulesData(title="View Action", rows=rows)
+
+
+class SalesInvoiceLine(BaseModel):
+    product_id: int | None
+    product_name: str
+    qty: float
+    rate: float
+    disc_per: float
+    discount: float
+    vat_amt: float
+    amount: float
+    salesman: str
+
+
+class SalesInvoiceDetails(BaseModel):
+    voucher_no: int
+    remarks: str
+    lines: list[SalesInvoiceLine]
+
+
+# Mirrors Modules.aspx.vb lnkbtnSInvoice_Click (rwInvoice popup).
+@router.get("/sales-invoice-details", response_model=SalesInvoiceDetails)
+def get_sales_invoice_details(voucher_no: int, cust_id: int) -> SalesInvoiceDetails:
+    with get_cursor() as cursor:
+        cursor.execute("EXEC webproc_GetSalesInvoiceDetails ?, ?", voucher_no, cust_id)
+        rows = _row(cursor)
+
+    def num(v) -> float:
+        return float(v or 0)
+
+    return SalesInvoiceDetails(
+        voucher_no=voucher_no,
+        remarks=(rows[0].get("Remarks") or "") if rows else "",
+        lines=[
+            SalesInvoiceLine(
+                product_id=r.get("ProductID"),
+                product_name=r.get("DisplayName") or "",
+                qty=num(r.get("qty")),
+                rate=num(r.get("Rate")),
+                disc_per=num(r.get("DiscPer")),
+                discount=num(r.get("Discount")),
+                vat_amt=num(r.get("VatAmt")),
+                amount=num(r.get("Amount")),
+                salesman=r.get("Salesman") or "",
+            )
+            for r in rows
+        ],
+    )
 
 
 @router.get("/pirated-modules")
