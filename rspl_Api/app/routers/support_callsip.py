@@ -639,6 +639,40 @@ def _merge_missed_calls_by_customer(rows: list[dict]) -> list[dict]:
     return merged
 
 
+def _effective_software(row: dict) -> str:
+    """Which product's Pending Missed Call list a row belongs to.
+
+    webfun_SIPMissedCalls labels a call by the extension that made or
+    received it: a hardcoded list of Jewelsoft extensions
+    ('39','58','37','71',...), BillKwik ones, and so on. Any extension not in
+    those lists defaults to RETAILWARE. So when someone whose extension isn't
+    listed (e.g. a new staff member, ext 123) calls a Jewelsoft customer and
+    the call is missed, it shows up in the *Retailware* list. That happened
+    for CustID 62868 (BHONDVE JWELERS, a JEWELSOFT customer) on 2026-12-02.
+
+    For a registered customer whose own Software attribute
+    (CustomerAttributes AttributeID=1) names one of the product support
+    lines, use that instead. Calls on the dedicated Marketing / DMS /
+    E-commerce lines keep their line-based label, because those lists are
+    about the line, not the customer's product. Unregistered numbers, and
+    customers with a blank, OTHER or N/A software, also keep the line-based
+    label.
+    """
+    line_software = (row.get("Software") or "").strip().upper()
+    if line_software not in ("RETAILWARE", "JEWELSOFT", "BILLKWIK"):
+        return line_software
+    if not row.get("EntityID"):
+        return line_software
+    customer_software = (row.get("Software Name") or "").strip().upper()
+    if customer_software.startswith("JEWELSOFT"):
+        return "JEWELSOFT"
+    if customer_software.startswith("BILLKWIK"):
+        return "BILLKWIK"
+    if customer_software.startswith("RETAILWARE"):  # RETAILWARE, RETAILWAREPRO, RETAILWARE F&B
+        return "RETAILWARE"
+    return line_software
+
+
 @router.get("/missed-calls", response_model=list[MissedCallRow])
 def get_missed_calls(product: str = "", from_date: date | None = None, to_date: date | None = None) -> list[MissedCallRow]:
     # WITH RECOMPILE (2026-07-30): confirmed live this is a textbook
@@ -665,15 +699,33 @@ def get_missed_calls(product: str = "", from_date: date | None = None, to_date: 
     # cdr_import_cursor (2026-10-22): this proc used to run the SynapseCDR
     # call-log import first, and concurrent runs locked each other out until
     # the whole API hung — see app/db.py.
+    #
+    # 2026-12-02: no longer calls WebProc_SIPMissedCalls itself — it runs the
+    # same SELECT (same function, same two CustomerAttributes joins) but
+    # without the proc's `WHERE Software=@Software`, so the product filter
+    # can be applied after _effective_software() below. OPTION (RECOMPILE)
+    # keeps the parameter-sniffing protection described above.
+    software_filter = (product or "").strip().upper() or "RETAILWARE"
     with cdr_import_cursor() as cursor:
         cursor.execute(
-            "EXEC WebProc_SIPMissedCalls ?, ?, ? WITH RECOMPILE",
+            """
+            SELECT s.RecordNo, s.EntityID, s.EntityType, s.EntityName, s.EntityPhone, s.CallDate, s.CallTime,
+                   s.MinCallTime, s.CallType, s.AMCAmount, s.AMCExpiryDate, s.Processed, s.ActionStateID, s.Cnt,
+                   s.Ledgerbalance, s.Software, s.ExecutiveName, s.SIDateDifflessThanOneMonth,
+                   ca.AttrValue AS [Software Name], ISNULL(cam.AttrValue, '') AS AdvanceAMC
+            FROM dbo.webfun_SIPMissedCalls(?, ?) s
+            LEFT OUTER JOIN CustomerAttributes ca ON s.EntityID = ca.CustID AND ca.AttributeID = 1 AND ca.DepID = 1
+            LEFT OUTER JOIN CustomerAttributes cam ON s.EntityID = cam.CustID AND cam.AttributeID = 37
+                 AND cam.AttrValue = 'ADVANCE AMC'
+            ORDER BY s.RecordNo
+            OPTION (RECOMPILE)
+            """,
             from_date.isoformat() if from_date else None,
             to_date.isoformat() if to_date else None,
-            product,
         )
         rows = rows_to_dicts(cursor)
 
+    rows = [r for r in rows if _effective_software(r) == software_filter]
     rows = _merge_missed_calls_by_customer(rows)
 
     return [
